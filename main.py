@@ -10,9 +10,29 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     InlineKeyboardButton,
     FSInputFile,
+    BufferedInputFile,
     InputMediaPhoto,
 )
 from dotenv import load_dotenv
+async def download_photo_file(url: str) -> BufferedInputFile | FSInputFile:
+    """Скачивает фото по URL на стороне бота, обходя блокировку серверов Telegram."""
+    if url:
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
+            "Referer": "https://xn--e1anemgdh4eo.xn--p1ai",
+        }
+        try:
+            async with aiohttp.ClientSession(headers=headers) as session:
+                async with session.get(url, timeout=10) as resp:
+                    if resp.status == 200:
+                        img_bytes = await resp.read()
+                        if img_bytes:
+                            return BufferedInputFile(img_bytes, filename="place.jpg")
+        except Exception as e:
+            print(f"Не удалось скачать фото {url}: {e}")
+
+    # Если фото по ссылке всё же недоступно — берём локальную картинку-заглушку из проекта
+    return FSInputFile("resources/placeholder.jpg")
 
 load_dotenv()
 TOKEN = getenv("BOT_TOKEN")
