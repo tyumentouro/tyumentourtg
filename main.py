@@ -70,7 +70,7 @@ def main_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="Места", callback_data="places")],
-            [InlineKeyboardButton(text="Скачать наше мобильное приложение", callback_data="mobile")],
+            [InlineKeyboardButton(text="Скачать наше мобильное приложение", url="https://app.tyumen-lab.ru/ttap.apk")],
             [
                 InlineKeyboardButton(text="О нас", callback_data="about"),
                 InlineKeyboardButton(text="Перейти на сайт", url="https://xn--e1anemgdh4eo.xn--p1ai"),
