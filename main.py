@@ -21,7 +21,7 @@ dp = Dispatcher()
 router = Router()
 dp.include_router(router)
 
-file_path = "resources/ttap.apk"
+file_path = "https://app.tyumen-lab.ru/ttap.apk"
 API_URL = "https://tyumen-lab.ru/api.php"
 
 FALLBACK_PHOTO = "https://bitrix24.ru"
