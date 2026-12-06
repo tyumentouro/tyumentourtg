@@ -1,47 +1,43 @@
 from os import getenv
 import asyncio
-import html
-import io
+import logging
 import re
 import aiohttp
 from aiogram import Bot, Dispatcher, Router, F
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     Message,
     CallbackQuery,
     InlineKeyboardMarkup,
     InlineKeyboardButton,
-    FSInputFile,
-    BufferedInputFile,
     InputMediaPhoto,
+    URLInputFile,
 )
 from dotenv import load_dotenv
 
 load_dotenv()
 TOKEN = getenv("BOT_TOKEN")
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+log = logging.getLogger("tyumen-tour-bot")
+
 dp = Dispatcher()
 router = Router()
 dp.include_router(router)
 
-# Пути к локальным файлам и точные URL-адреса
-APK_FILE_PATH = "resources/ttap.apk"
-PLACEHOLDER_IMAGE_PATH = "resources/placeholder.jpg"
-API_URL = "https://tyumen-lab.ru/api.php"
-FORM_URL = "https://tyumen-lab.ru/form.php"
+APK_URL = "https://app.tyumen-lab.ru/ttap.apk"
 SITE_URL = "https://xn--e1anemgdh4eo.xn--p1ai"
+API_URL = "https://tyumen-lab.ru/api.php"
 
-places_cache: dict[str, list[dict]] = {}
+# Реальная картинка-заглушка (прямой URL на изображение)
+FALLBACK_PHOTO = "https://tyumen-lab.ru/static/fallback.jpg"
 
-
-class SuggestPlaceState(StatesGroup):
-    choosing_city = State()
-    entering_title = State()
-    entering_description = State()
-    entering_address = State()
-    uploading_photo = State()
+CACHE_TTL = 300  # секунд
+places_cache: dict[str, tuple[float, list[dict]]] = {}
 
 
 def clean_text(text: str) -> str:
@@ -53,10 +49,16 @@ def clean_text(text: str) -> str:
     return "\n\n".join(p for p in paragraphs if p)
 
 
+def is_valid_url(url: str) -> bool:
+    return isinstance(url, str) and url.startswith(("http://", "https://"))
+
+
 async def fetch_places_for_city(city: str, force_refresh: bool = False) -> list[dict]:
-    """Получает места из MySQL через https://tyumen-lab.ru."""
-    if not force_refresh and city in places_cache and places_cache[city]:
-        return places_cache[city]
+    """Получает места из MySQL через https://tyumen-lab.ru с TTL-кэшем."""
+    now = asyncio.get_event_loop().time()
+    cached = places_cache.get(city)
+    if not force_refresh and cached and now - cached[0] < CACHE_TTL and cached[1]:
+        return cached[1]
 
     headers = {
         "User-Agent": "Mozilla/5.0 (compatible; TyumenTourBot/1.0)",
@@ -68,78 +70,33 @@ async def fetch_places_for_city(city: str, force_refresh: bool = False) -> list[
             async with session.get(API_URL, params={"city": city}, timeout=10) as resp:
                 if resp.status == 200:
                     data = await resp.json(content_type=None)
-                    all_places = data.get("places", [])
-
+                    all_places = data.get("places", []) or []
                     city_places = [
                         p for p in all_places
                         if str(p.get("city", "")).strip().lower() == city.strip().lower()
                     ]
                     if city_places:
-                        places_cache[city] = city_places
+                        places_cache[city] = (now, city_places)
                         return city_places
+                    log.warning("Для города %s API вернул пустой список", city)
+                else:
+                    log.warning("API вернул статус %s для города %s", resp.status, city)
     except Exception as e:
-        print(f"Ошибка запроса к {API_URL}: {e}")
+        log.exception("Ошибка запроса к %s: %s", API_URL, e)
 
-    return places_cache.get(city, [])
-
-
-async def download_photo_file(url: str) -> BufferedInputFile | FSInputFile:
-    """Скачивает картинку по ссылке на стороне бота и упаковывает для Telegram."""
-    if url:
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
-            "Referer": SITE_URL,
-        }
-        try:
-            async with aiohttp.ClientSession(headers=headers) as session:
-                async with session.get(url, timeout=10) as resp:
-                    if resp.status == 200:
-                        img_bytes = await resp.read()
-                        if img_bytes:
-                            return BufferedInputFile(img_bytes, filename="place.jpg")
-        except Exception as e:
-            print(f"Не удалось скачать фото {url}: {e}")
-
-    return FSInputFile(PLACEHOLDER_IMAGE_PATH)
-
-
-async def send_place_to_server(data: dict, photo_bytes: bytes | None = None) -> tuple[bool, str]:
-    """Отправляет собранные в боте данные на https://tyumen-lab.ru методом POST."""
-    form = aiohttp.FormData()
-    form.add_field("city", data.get("city", ""))
-    form.add_field("title", data.get("title", ""))
-    form.add_field("description", data.get("description", ""))
-    form.add_field("address", data.get("address", ""))
-    form.add_field("image_url", data.get("image_url", ""))
-
-    if photo_bytes:
-        form.add_field(
-            "photo",
-            io.BytesIO(photo_bytes),
-            filename="place.jpg",
-            content_type="image/jpeg",
-        )
-
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.post(FORM_URL, data=form, timeout=15) as resp:
-                resp_text = await resp.text()
-                if resp.status == 200:
-                    return True, "Место успешно отправлено и сохранено!"
-                return False, f"Сервер вернул ошибку ({resp.status}): {resp_text[:150]}"
-    except Exception as e:
-        return False, f"Не удалось связаться с сервером: {e}"
+    if cached:
+        return cached[1]
+    return []
 
 
 def main_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="📍 Места", callback_data="places")],
-            [InlineKeyboardButton(text="➕ Предложить место", callback_data="suggest_start")],
-            [InlineKeyboardButton(text="📱 Скачать наше мобильное приложение", callback_data="mobile")],
+            [InlineKeyboardButton(text="Места", callback_data="places")],
+            [InlineKeyboardButton(text="Скачать наше мобильное приложение", url=APK_URL)],
             [
-                InlineKeyboardButton(text="ℹ️ О нас", callback_data="about"),
-                InlineKeyboardButton(text="🌐 Перейти на сайт", url=SITE_URL),
+                InlineKeyboardButton(text="О нас", callback_data="about"),
+                InlineKeyboardButton(text="Перейти на сайт", url=SITE_URL),
             ],
         ]
     )
@@ -151,29 +108,9 @@ def cities_keyboard() -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="Тюмень", callback_data="city:Тюмень")],
             [InlineKeyboardButton(text="Тобольск", callback_data="city:Тобольск")],
             [InlineKeyboardButton(text="Ялуторовск", callback_data="city:Ялуторовск")],
-            [InlineKeyboardButton(text="➕ Предложить место", callback_data="suggest_start")],
             [InlineKeyboardButton(text="← Вернуться в главное меню", callback_data="main")],
         ]
     )
-
-
-def suggest_city_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="Тюмень", callback_data="suggest_city:Тюмень")],
-            [InlineKeyboardButton(text="Тобольск", callback_data="suggest_city:Тобольск")],
-            [InlineKeyboardButton(text="Ялуторовск", callback_data="suggest_city:Ялуторовск")],
-            [InlineKeyboardButton(text="❌ Отмена", callback_data="suggest_cancel")],
-        ]
-    )
-
-
-def cancel_suggest_keyboard(allow_skip_photo: bool = False) -> InlineKeyboardMarkup:
-    buttons = []
-    if allow_skip_photo:
-        buttons.append([InlineKeyboardButton(text="⏭ Отправить без фото", callback_data="suggest_skip_photo")])
-    buttons.append([InlineKeyboardButton(text="❌ Отмена", callback_data="suggest_cancel")])
-    return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
 def place_navigation_keyboard(city: str, index: int, total: int) -> InlineKeyboardMarkup:
@@ -187,132 +124,215 @@ def place_navigation_keyboard(city: str, index: int, total: int) -> InlineKeyboa
             InlineKeyboardButton(text="Следующее ➡️", callback_data=f"place:{city}:{next_index}"),
         ])
 
-    keyboard.append([InlineKeyboardButton(text="➕ Предложить место", callback_data="suggest_start")])
     keyboard.append([InlineKeyboardButton(text="🏙 Выбрать другой город", callback_data="places")])
     keyboard.append([InlineKeyboardButton(text="🏠 В главное меню", callback_data="main")])
     return InlineKeyboardMarkup(inline_keyboard=keyboard)
 
 
-def mobile_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="Вернуться назад", callback_data="main")],
-            [
-                InlineKeyboardButton(text="О нас", callback_data="about"),
-                InlineKeyboardButton(text="Перейти на сайт", url=SITE_URL),
-            ],
-        ]
-    )
-
-
 def format_place_caption(city: str, place: dict, index: int, total: int) -> str:
-    title = html.escape(clean_text(place.get("title", "Без названия")))
-    desc = html.escape(clean_text(place.get("description", "")))
-    addr = html.escape(clean_text(place.get("address", "Не указан")))
+    """Формирует текст карточки с учётом лимита Telegram в 1024 символа."""
+    title = clean_text(place.get("title", "Без названия"))
+    desc = clean_text(place.get("description", ""))
+    addr = clean_text(place.get("address", "Не указан"))
 
     header = f"📍 <b>{title}</b> ({city} • {index + 1}/{total})\n\n"
     footer = f"\n\n🗺 <b>Адрес:</b> {addr}"
 
     max_desc_len = 1000 - len(header) - len(footer)
-    if len(desc) > max_desc_len:
+    if max_desc_len <= 0:
+        # Экстремальный случай — обрезаем описание полностью
+        desc = ""
+    elif len(desc) > max_desc_len:
         desc = desc[: max_desc_len - 3].rsplit(" ", 1)[0] + "..."
 
     return f"{header}{desc}{footer}"
 
 
-# --- ОБРАБОТЧИКИ ПРОСМОТРА МЕСТ ---
+def pick_photo(place: dict) -> str:
+    url = (place.get("image_url") or "").strip()
+    if is_valid_url(url):
+        return url
+    return FALLBACK_PHOTO
+
+
+async def safe_answer(callback: CallbackQuery, *args, **kwargs):
+    """callback.answer() в finally — чтобы кнопка не зависла при любой ошибке."""
+    try:
+        await callback.answer(*args, **kwargs)
+    except TelegramBadRequest as e:
+        log.debug("callback.answer: %s", e)
+
+
+# ---------------------------------------------------------------------------
+# Меню
+# ---------------------------------------------------------------------------
 
 @router.callback_query(F.data == "places")
 async def choose_city_handler(callback: CallbackQuery):
-    await callback.message.answer(
-        "Выберите город, чтобы посмотреть интересные места:",
-        reply_markup=cities_keyboard(),
-    )
-    await callback.answer()
+    try:
+        await callback.message.edit_text(
+            "Выберите город, чтобы посмотреть места из базы:",
+            reply_markup=cities_keyboard(),
+        )
+    except TelegramBadRequest:
+        # Старое сообщение нельзя отредактировать (например, это был документ)
+        await callback.message.answer(
+            "Выберите город, чтобы посмотреть места из базы:",
+            reply_markup=cities_keyboard(),
+        )
+    await safe_answer(callback)
 
+
+@router.callback_query(F.data == "main")
+async def back_to_main(callback: CallbackQuery):
+    text = "Добро пожаловать в бот ТюменьТур\n\nВыберите, что нужно, в меню ниже:"
+    try:
+        await callback.message.edit_text(text, reply_markup=main_keyboard())
+    except TelegramBadRequest:
+        await callback.message.answer(text, reply_markup=main_keyboard())
+    await safe_answer(callback)
+
+
+@router.callback_query(F.data == "about")
+async def about_handler(callback: CallbackQuery):
+    text = "О нас:\n\n\nТекста нет"
+    try:
+        await callback.message.edit_text(text, reply_markup=main_keyboard())
+    except TelegramBadRequest:
+        await callback.message.answer(text, reply_markup=main_keyboard())
+    await safe_answer(callback)
+
+
+# ---------------------------------------------------------------------------
+# Места
+# ---------------------------------------------------------------------------
 
 @router.callback_query(F.data.startswith("city:"))
 async def show_first_place(callback: CallbackQuery):
     city = callback.data.split(":", 1)[1]
-    await callback.answer("Загружаю места...")
-
     places = await fetch_places_for_city(city, force_refresh=True)
 
     if not places:
-        await callback.message.answer(
-            f"Не удалось получить места для города {city} с сервера. Попробуйте позже.",
-            reply_markup=cities_keyboard(),
-        )
+        text = f"Не удалось получить места для города {city} с сервера. Попробуйте позже."
+        try:
+            await callback.message.edit_text(text, reply_markup=cities_keyboard())
+        except TelegramBadRequest:
+            await callback.message.answer(text, reply_markup=cities_keyboard())
+        await safe_answer(callback)
         return
 
     place = places[0]
-    photo_url = (place.get("image_url") or "").strip()
-    photo_file = await download_photo_file(photo_url)
+    photo_url = pick_photo(place)
     caption = format_place_caption(city, place, 0, len(places))
     kb = place_navigation_keyboard(city, 0, len(places))
 
-    await callback.message.answer_photo(
-        photo=photo_file,
-        caption=caption,
-        parse_mode="HTML",
-        reply_markup=kb,
-    )
+    try:
+        await callback.message.answer_photo(
+            photo=photo_url,
+            caption=caption,
+            parse_mode="HTML",
+            reply_markup=kb,
+        )
+    except Exception as e:
+        log.warning("Не удалось отправить фото %s: %s", photo_url, e)
+        try:
+            await callback.message.answer_photo(
+                photo=FALLBACK_PHOTO,
+                caption=caption,
+                parse_mode="HTML",
+                reply_markup=kb,
+            )
+        except Exception as e2:
+            log.exception("Fallback-фото тоже не отправилось: %s", e2)
+            # отправляем хотя бы текст
+            await callback.message.answer(
+                caption, parse_mode="HTML", reply_markup=kb
+            )
+    await safe_answer(callback)
 
 
 @router.callback_query(F.data.startswith("place:"))
 async def switch_place_handler(callback: CallbackQuery):
-    _, city, index_str = callback.data.split(":")
-    index = int(index_str)
+    # безопасный парсинг: "place:<city>:<index>"
+    try:
+        _, rest = callback.data.split(":", 1)
+        city, index_str = rest.rsplit(":", 1)
+        index = int(index_str)
+    except (ValueError, IndexError):
+        await safe_answer(callback, "Некорректные данные", show_alert=True)
+        return
 
     places = await fetch_places_for_city(city, force_refresh=False)
     if not places:
-        await callback.answer("Список мест пуст", show_alert=True)
+        await safe_answer(callback, "Список мест пуст", show_alert=True)
         return
 
-    await callback.answer()
     index = index % len(places)
     place = places[index]
-    photo_url = (place.get("image_url") or "").strip()
-    photo_file = await download_photo_file(photo_url)
+    photo_url = pick_photo(place)
     caption = format_place_caption(city, place, index, len(places))
     kb = place_navigation_keyboard(city, index, len(places))
-    media = InputMediaPhoto(media=photo_file, caption=caption, parse_mode="HTML")
-    await callback.message.edit_media(media=media, reply_markup=kb)
+
+    try:
+        media = InputMediaPhoto(media=photo_url, caption=caption, parse_mode="HTML")
+        await callback.message.edit_media(media=media, reply_markup=kb)
+    except TelegramBadRequest as e:
+        if "message is not modified" in str(e).lower():
+            await safe_answer(callback)
+            return
+        log.warning("edit_media не удалось (%s), пробуем fallback", e)
+        try:
+            media = InputMediaPhoto(media=FALLBACK_PHOTO, caption=caption, parse_mode="HTML")
+            await callback.message.edit_media(media=media, reply_markup=kb)
+        except TelegramBadRequest as e2:
+            if "message is not modified" not in str(e2).lower():
+                log.exception("Fallback edit_media тоже не удался: %s", e2)
+    except Exception as e:
+        log.exception("Ошибка switch_place_handler: %s", e)
+
+    await safe_answer(callback)
 
 
-# --- ОБРАБОТЧИКИ ПРЕДЛОЖЕНИЯ НОВОГО МЕСТА (FSM -> form.php) ---
+# ---------------------------------------------------------------------------
+# Приложение
+# ---------------------------------------------------------------------------
 
-@router.callback_query(F.data == "suggest_start")
-async def suggest_start_handler(callback: CallbackQuery, state: FSMContext):
-    await state.clear()
-    await state.set_state(SuggestPlaceState.choosing_city)
-    await callback.message.answer(
-        "Шаг 1 из 5. Выберите город, в котором находится место:",
-        parse_mode="HTML",
-        reply_markup=suggest_city_keyboard(),
-    )
-    await callback.answer()
-
-
-@router.callback_query(F.data == "suggest_cancel")
-async def suggest_cancel_handler(callback: CallbackQuery, state: FSMContext):
-    await state.clear()
-    await callback.message.answer(
-        "Добавление места отменено. Вы вернулись в главное меню:",
+@router.callback_query(F.data == "mobile")
+async def mobile_handler(callback: CallbackQuery):
+    file_to_send = URLInputFile(APK_URL, filename="ttap.apk")
+    await callback.message.answer_document(
+        document=file_to_send,
+        caption="APK-файл нашего приложения",
         reply_markup=main_keyboard(),
     )
-    await callback.answer()
+    await safe_answer(callback)
 
 
-@router.callback_query(SuggestPlaceState.choosing_city, F.data.startswith("suggest_city:"))
-async def suggest_city_chosen(callback: CallbackQuery, state: FSMContext):
-    city = callback.data.split(":", 1)[1]
-    await state.update_data(city=city)
-    await state.set_state(SuggestPlaceState.entering_title)
-    await callback.message.answer(
-        f"Выбран город: {city}\n\n"
-        "Шаг 2 из 5. Введите название места (например, Сквер Сибирских кошек):",
-        parse_mode="HTML",
-        reply_markup=cancel_suggest_keyboard(),
+@router.message(Command("download"))
+async def mob(message: Message):
+    file_to_send = URLInputFile(APK_URL, filename="ttap.apk")
+    await message.answer_document(document=file_to_send, caption="APK-файл нашего приложения")
+
+
+# ---------------------------------------------------------------------------
+# Старт
+# ---------------------------------------------------------------------------
+
+@router.message(Command("start"))
+async def start(message: Message):
+    await message.answer(
+        "Добро пожаловать в бот ТюменьТур\n\nВыберите, что нужно, в меню ниже:",
+        reply_markup=main_keyboard(),
     )
-    await callback.answer()
+
+
+async def main():
+    if not TOKEN:
+        raise SystemExit("BOT_TOKEN не задан в .env")
+    bot = Bot(token=TOKEN)
+    log.info("Запуск")
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
