@@ -1,10 +1,13 @@
 from os import getenv
 import asyncio
 import html
+import io
 import re
 import aiohttp
 from aiogram import Bot, Dispatcher, Router, F
 from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     Message,
     CallbackQuery,
@@ -26,16 +29,26 @@ dp.include_router(router)
 # Пути к локальным файлам и точные URL-адреса
 APK_FILE_PATH = "resources/ttap.apk"
 PLACEHOLDER_IMAGE_PATH = "resources/placeholder.jpg"
-API_URL = "https://tyumen-lab.ru/api.php"
-FORM_URL = "https://tyumen-lab.ru/form.php"
+API_URL = "https://tyumen-lab.ru"
+FORM_URL = "https://tyumen-lab.ru"
 SITE_URL = "https://xn--e1anemgdh4eo.xn--p1ai"
 
-# Кэш мест по городам для быстрого переключения
+# Кэш мест по городам
 places_cache: dict[str, list[dict]] = {}
 
 
+# --- СОСТОЯНИЯ ДЛЯ ВВОДА НОВОГО МЕСТА (FSM) ---
+
+class SuggestPlaceState(StatesGroup):
+    choosing_city = State()
+    entering_title = State()
+    entering_description = State()
+    entering_address = State()
+    uploading_photo = State()
+
+
 def clean_text(text: str) -> str:
-    """Убирает лишние разрывы строк внутри предложений, сохраняя абзацы."""
+    """Убирает лишние переносы строк внутри предложений, сохраняя абзацы."""
     if not text:
         return ""
     text = text.replace("\r\n", "\n").replace("\\r\\n", "\n").replace("\\n", "\n")
@@ -44,7 +57,7 @@ def clean_text(text: str) -> str:
 
 
 async def fetch_places_for_city(city: str, force_refresh: bool = False) -> list[dict]:
-    """Загружает список мест из MySQL через https://tyumen-lab.ru."""
+    """Получает места из MySQL через https://tyumen-lab.ru."""
     if not force_refresh and city in places_cache and places_cache[city]:
         return places_cache[city]
 
@@ -93,13 +106,41 @@ async def download_photo_file(url: str) -> BufferedInputFile | FSInputFile:
     return FSInputFile(PLACEHOLDER_IMAGE_PATH)
 
 
+async def send_place_to_server(data: dict, photo_bytes: bytes | None = None) -> tuple[bool, str]:
+    """Отправляет собранные в боте данные на https://tyumen-lab.ru методом POST."""
+    form = aiohttp.FormData()
+    form.add_field("city", data.get("city", ""))
+    form.add_field("title", data.get("title", ""))
+    form.add_field("description", data.get("description", ""))
+    form.add_field("address", data.get("address", ""))
+    form.add_field("image_url", data.get("image_url", ""))
+
+    if photo_bytes:
+        form.add_field(
+            "photo",
+            io.BytesIO(photo_bytes),
+            filename="place.jpg",
+            content_type="image/jpeg"
+        )
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(FORM_URL, data=form, timeout=15) as resp:
+                resp_text = await resp.text()
+                if resp.status == 200:
+                    return True, "Место успешно отправлено и сохранено!"
+                return False, f"Сервер вернул ошибку ({resp.status}): {resp_text[:150]}"
+    except Exception as e:
+        return False, f"Не удалось связаться с сервером: {e}"
+
+
 # --- КЛАВИАТУРЫ ---
 
 def main_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="📍 Места", callback_data="places")],
-            [InlineKeyboardButton(text="➕ Предложить место", url=FORM_URL)],
+            [InlineKeyboardButton(text="➕ Предложить место", callback_data="suggest_start")],
             [InlineKeyboardButton(text="📱 Скачать наше мобильное приложение", callback_data="mobile")],
             [
                 InlineKeyboardButton(text="ℹ️ О нас", callback_data="about"),
@@ -115,14 +156,32 @@ def cities_keyboard() -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="Тюмень", callback_data="city:Тюмень")],
             [InlineKeyboardButton(text="Тобольск", callback_data="city:Тобольск")],
             [InlineKeyboardButton(text="Ялуторовск", callback_data="city:Ялуторовск")],
-            [InlineKeyboardButton(text="➕ Предложить место", url=FORM_URL)],
+            [InlineKeyboardButton(text="➕ Предложить место", callback_data="suggest_start")],
             [InlineKeyboardButton(text="← Вернуться в главное меню", callback_data="main")],
         ]
     )
 
 
+def suggest_city_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="Тюмень", callback_data="suggest_city:Тюмень")],
+            [InlineKeyboardButton(text="Тобольск", callback_data="suggest_city:Тобольск")],
+            [InlineKeyboardButton(text="Ялуторовск", callback_data="suggest_city:Ялуторовск")],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="suggest_cancel")],
+        ]
+    )
+
+
+def cancel_suggest_keyboard(allow_skip_photo: bool = False) -> InlineKeyboardMarkup:
+    buttons = []
+    if allow_skip_photo:
+        buttons.append([InlineKeyboardButton(text="⏭ Отправить без фото", callback_data="suggest_skip_photo")])
+    buttons.append([InlineKeyboardButton(text="❌ Отмена", callback_data="suggest_cancel")])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
 def place_navigation_keyboard(city: str, index: int, total: int) -> InlineKeyboardMarkup:
-    """Клавиатура навигации по карточкам мест."""
     prev_index = (index - 1) % total
     next_index = (index + 1) % total
 
@@ -133,7 +192,7 @@ def place_navigation_keyboard(city: str, index: int, total: int) -> InlineKeyboa
             InlineKeyboardButton(text="Следующее ➡️", callback_data=f"place:{city}:{next_index}"),
         ])
 
-    keyboard.append([InlineKeyboardButton(text="➕ Предложить место", url=FORM_URL)])
+    keyboard.append([InlineKeyboardButton(text="➕ Предложить место", callback_data="suggest_start")])
     keyboard.append([InlineKeyboardButton(text="🏙 Выбрать другой город", callback_data="places")])
     keyboard.append([InlineKeyboardButton(text="🏠 В главное меню", callback_data="main")])
     return InlineKeyboardMarkup(inline_keyboard=keyboard)
@@ -152,7 +211,6 @@ def mobile_keyboard() -> InlineKeyboardMarkup:
 
 
 def format_place_caption(city: str, place: dict, index: int, total: int) -> str:
-    """Формирует подпись под фото: название, описание и адрес (в пределах 1024 символов)."""
     title = html.escape(clean_text(place.get("title", "Без названия")))
     desc = html.escape(clean_text(place.get("description", "")))
     addr = html.escape(clean_text(place.get("address", "Не указан")))
@@ -167,7 +225,7 @@ def format_place_caption(city: str, place: dict, index: int, total: int) -> str:
     return f"{header}{desc}{footer}"
 
 
-# --- ОБРАБОТЧИКИ ---
+# --- ОБРАБОТЧИКИ ПРОСМОТРА МЕСТ ---
 
 @router.callback_query(F.data == "places")
 async def choose_city_handler(callback: CallbackQuery):
@@ -212,69 +270,165 @@ async def switch_place_handler(callback: CallbackQuery):
     index = int(index_str)
 
     places = await fetch_places_for_city(city, force_refresh=False)
-    if not places:
-        await callback.answer("Список мест пуст", show_alert=True)
-        return
+if not places:
+await callback.answer("Список мест пуст", show_alert=True)
+return
+await callback.answer()
+index = index % len(places)
+place = places[index]
+photo_url = (place.get("image_url") or "").strip()
+photo_file = await download_photo_file(photo_url)
+caption = format_place_caption(city, place, index, len(places))
+kb = place_navigation_keyboard(city, index, len(places))
+media = InputMediaPhoto(media=photo_file, caption=caption, parse_mode="HTML")
+await callback.message.edit_media(media=media, reply_markup=kb)
 
-    await callback.answer()
+--- ОБРАБОТЧИКИ ПРЕДЛОЖЕНИЯ НОВОГО МЕСТА (FSM -> form.php) ---
 
-    index = index % len(places)
-    place = places[index]
-    photo_url = (place.get("image_url") or "").strip()
-    photo_file = await download_photo_file(photo_url)
-    caption = format_place_caption(city, place, index, len(places))
-    kb = place_navigation_keyboard(city, index, len(places))
+@router.callback_query(F.data == "suggest_start")
+async def suggest_start_handler(callback: CallbackQuery, state: FSMContext):
+await state.clear()
+await state.set_state(SuggestPlaceState.choosing_city)
+await callback.message.answer(
+"Шаг 1 из 5. Выберите город, в котором находится место:",
+parse_mode="HTML",
+reply_markup=suggest_city_keyboard(),
+)
+await callback.answer()
+@router.callback_query(F.data == "suggest_cancel")
+async def suggest_cancel_handler(callback: CallbackQuery, state: FSMContext):
+await state.clear()
+await callback.message.answer(
+"Добавление места отменено. Вы вернулись в главное меню:",
+reply_markup=main_keyboard(),
+)
+await callback.answer()
+@router.callback_query(SuggestPlaceState.choosing_city, F.data.startswith("suggest_city:"))
+async def suggest_city_chosen(callback: CallbackQuery, state: FSMContext):
+city = callback.data.split(":", 1)[1]
+await state.update_data(city=city)
+await state.set_state(SuggestPlaceState.entering_title)
+await callback.message.answer(
+f"Выбран город: {city}\n\n"
+"Шаг 2 из 5. Введите название места (например, Сквер Сибирских кошек):",
+parse_mode="HTML",
+reply_markup=cancel_suggest_keyboard(),
+)
+await callback.answer()
+@router.message(SuggestPlaceState.entering_title)
+async def suggest_title_entered(message: Message, state: FSMContext):
+if not message.text:
+await message.answer("Пожалуйста, отправьте название текстом.", reply_markup=cancel_suggest_keyboard())
+return
+await state.update_data(title=message.text.strip())
+await state.set_state(SuggestPlaceState.entering_description)
+await message.answer(
+"Шаг 3 из 5. Напишите описание этого места (что там интересного, когда открыто и т.д.):",
+parse_mode="HTML",
+reply_markup=cancel_suggest_keyboard(),
+)
+@router.message(SuggestPlaceState.entering_description)
+async def suggest_description_entered(message: Message, state: FSMContext):
+if not message.text:
+await message.answer("Пожалуйста, отправьте описание текстом.", reply_markup=cancel_suggest_keyboard())
+return
+await state.update_data(description=message.text.strip())
+await state.set_state(SuggestPlaceState.entering_address)
+await message.answer(
+"Шаг 4 из 5. Укажите точный адрес места (улица, дом или координаты):",
+parse_mode="HTML",
+reply_markup=cancel_suggest_keyboard(),
+)
+@router.message(SuggestPlaceState.entering_address)
+async def suggest_address_entered(message: Message, state: FSMContext):
+if not message.text:
+await message.answer("Пожалуйста, отправьте адрес текстом.", reply_markup=cancel_suggest_keyboard())
+return
+await state.update_data(address=message.text.strip())
+await state.set_state(SuggestPlaceState.uploading_photo)
+await message.answer(
+"Шаг 5 из 5. Отправьте фотографию этого места (как картинку из галереи или ссылкой на изображение), либо нажмите «Отправить без фото»:",
+parse_mode="HTML",
+reply_markup=cancel_suggest_keyboard(allow_skip_photo=True),
+)
+@router.callback_query(SuggestPlaceState.uploading_photo, F.data == "suggest_skip_photo")
+async def suggest_skip_photo_handler(callback: CallbackQuery, state: FSMContext):
+await callback.answer("Отправляю данные на сервер...")
+data = await state.get_data()
+success, status_msg = await send_place_to_server(data, photo_bytes=None)
+await state.clear()
+if success:
+places_cache.pop(data.get("city", ""), None)  # Сбрасываем кэш, чтобы новое место сразу появилось
+await callback.message.answer(f"✅ {status_msg}", reply_markup=main_keyboard())
+else:
+await callback.message.answer(f"❌ {status_msg}", reply_markup=main_keyboard())
+@router.message(SuggestPlaceState.uploading_photo)
+async def suggest_photo_received(message: Message, state: FSMContext, bot: Bot):
+photo_bytes = None
+image_url = ""
+if message.photo:
+# Берем фото максимального разрешения и скачиваем в память
+largest_photo = message.photo[-1]
+buffer = io.BytesIO()
+await bot.download(largest_photo, destination=buffer)
+photo_bytes = buffer.getvalue()
+elif message.text and message.text.strip().startswith(("http://", "https://")):
+image_url = message.text.strip()
+else:
+await message.answer(
+"Пожалуйста, прикрепите фотографию как картинку, вставьте прямую ссылку (http/https) или нажмите «Отправить без фото».",
+reply_markup=cancel_suggest_keyboard(allow_skip_photo=True),
+)
+return
+wait_msg = await message.answer("⏳ Отправляю информацию на сервер...")
+await state.update_data(image_url=image_url)
+data = await state.get_data()
+success, status_msg = await send_place_to_server(data, photo_bytes=photo_bytes)
+await state.clear()
+await wait_msg.delete()
+if success:
+places_cache.pop(data.get("city", ""), None)
+await message.answer(f"✅ {status_msg}", reply_markup=main_keyboard())
+else:
+await message.answer(f"❌ {status_msg}", reply_markup=main_keyboard())
 
-    media = InputMediaPhoto(media=photo_file, caption=caption, parse_mode="HTML")
-    await callback.message.edit_media(media=media, reply_markup=kb)
-
+--- ОСТАЛЬНЫЕ ОБРАБОТЧИКИ ---
 
 @router.callback_query(F.data == "about")
 async def about_handler(callback: CallbackQuery):
-    await callback.message.answer("О нас:\n\nТюменьТур — путеводитель по интересным местам Тюменской области.")
-    await callback.answer()
-
-
+await callback.message.answer("О нас:\n\nТюменьТур — путеводитель по интересным местам Тюменской области.")
+await callback.answer()
 @router.callback_query(F.data == "mobile")
 async def mobile_handler(callback: CallbackQuery):
-    file_to_send = FSInputFile(APK_FILE_PATH)
-    await callback.message.answer_document(
-        document=file_to_send,
-        caption="APK-файл нашего приложения",
-        reply_markup=mobile_keyboard(),
-    )
-    await callback.answer()
-
-
+file_to_send = FSInputFile(APK_FILE_PATH)
+await callback.message.answer_document(
+document=file_to_send,
+caption="APK-файл нашего приложения",
+reply_markup=mobile_keyboard(),
+)
+await callback.answer()
 @router.callback_query(F.data == "main")
-async def back_to_main(callback: CallbackQuery):
-    await callback.message.answer(
-        "Добро пожаловать в бот ТюменьТур\n\nВыберите, что нужно, в меню ниже:",
-        reply_markup=main_keyboard(),
-    )
-    await callback.answer()
-
-
+async def back_to_main(callback: CallbackQuery, state: FSMContext):
+await state.clear()
+await callback.message.answer(
+"Добро пожаловать в бот ТюменьТур\n\nВыберите, что нужно, в меню ниже:",
+reply_markup=main_keyboard(),
+)
+await callback.answer()
 @router.message(Command("start"))
-async def start(message: Message):
-    await message.answer(
-        "Добро пожаловать в бот ТюменьТур\n\nВыберите, что нужно, в меню ниже:",
-        reply_markup=main_keyboard(),
-    )
-
-
+async def start(message: Message, state: FSMContext):
+await state.clear()
+await message.answer(
+"Добро пожаловать в бот ТюменьТур\n\nВыберите, что нужно, в меню ниже:",
+reply_markup=main_keyboard(),
+)
 @router.message(Command("download"))
 async def mob(message: Message):
-    file_to_send = FSInputFile(APK_FILE_PATH)
-    await message.answer_document(document=file_to_send, caption="APK-файл нашего приложения")
-
-
+file_to_send = FSInputFile(APK_FILE_PATH)
+await message.answer_document(document=file_to_send, caption="APK-файл нашего приложения")
 async def main():
-    bot = Bot(token=TOKEN)
-    print("Бот запущен")
-    await dp.start_polling(bot)
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
-    
+bot = Bot(token=TOKEN)
+print("Бот запущен")
+await dp.start_polling(bot)
+if name == "main":
+asyncio.run(main())
