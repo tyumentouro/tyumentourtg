@@ -141,7 +141,7 @@ def main_keyboard() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [InlineKeyboardButton(text="📍 Места", callback_data="places")],
             [InlineKeyboardButton(text="➕ Предложить место", callback_data="suggest_start")],
-            [InlineKeyboardButton(text="📱 Скачать наше мобильное приложение", url="app.tyumen-lab.ru/ttap.apk")],
+            [InlineKeyboardButton(text="📱 Скачать наше мобильное приложение", callback_data="mobile")],
             [
                 InlineKeyboardButton(text="ℹ️ О нас", callback_data="about"),
                 InlineKeyboardButton(text="🌐 Перейти на сайт", url=SITE_URL),
@@ -220,7 +220,7 @@ def format_place_caption(city: str, place: dict, index: int, total: int) -> str:
 
     max_desc_len = 1000 - len(header) - len(footer)
     if len(desc) > max_desc_len:
-        desc = desc[: max_desc_len - 3].rsplit(" ", 1) + "..."
+        desc = desc[: max_desc_len - 3].rsplit(" ", 1)[0] + "..."
 
     return f"{header}{desc}{footer}"
 
@@ -238,7 +238,7 @@ async def choose_city_handler(callback: CallbackQuery):
 
 @router.callback_query(F.data.startswith("city:"))
 async def show_first_place(callback: CallbackQuery):
-    city = callback.data.split(":", 1)
+    city = callback.data.split(":", 1)[1]
     await callback.answer("Загружаю места...")
 
     places = await fetch_places_for_city(city, force_refresh=True)
@@ -250,7 +250,7 @@ async def show_first_place(callback: CallbackQuery):
         )
         return
 
-    place = places
+    place = places[0]
     photo_url = (place.get("image_url") or "").strip()
     photo_file = await download_photo_file(photo_url)
     caption = format_place_caption(city, place, 0, len(places))
@@ -312,7 +312,7 @@ async def suggest_cancel_handler(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(SuggestPlaceState.choosing_city, F.data.startswith("suggest_city:"))
 async def suggest_city_chosen(callback: CallbackQuery, state: FSMContext):
-    city = callback.data.split(":", 1)
+    city = callback.data.split(":", 1)[1]
     await state.update_data(city=city)
     await state.set_state(SuggestPlaceState.entering_title)
     await callback.message.answer(
