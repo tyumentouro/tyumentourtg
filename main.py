@@ -29,7 +29,7 @@ dp.include_router(router)
 
 APK_FILE_PATH = "resources/ttap.apk"
 PLACEHOLDER_IMAGE_PATH = "resources/placeholder.jpg"
-API_URL = "https://tyumen-lab.ru"
+API_URL = "https://tyumen-lab.ru/api.php"
 SITE_URL = "https://xn--e1anemgdh4eo.xn--p1ai"
 
 places_cache: dict[str, list[dict]] = {}
