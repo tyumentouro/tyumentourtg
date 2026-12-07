@@ -308,7 +308,7 @@ async def switch_place_handler(callback: CallbackQuery):
     caption = format_place_caption(city, place, index, len(places))
     kb = place_navigation_keyboard(city, index, len(places))
     media = InputMediaPhoto(media=photo_file, caption=caption, parse_mode="HTML")
-    await callback.message.edit_media(message, media=media, reply_markup=kb)
+    await callback.message.edit_media(media=media, reply_markup=kb)
 
 
 # --- ОБРАБОТЧИКИ ПРЕДЛОЖЕНИЯ НОВОГО МЕСТА (FSM) ---
@@ -328,7 +328,7 @@ async def suggest_start_handler(callback: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data == "suggest_cancel")
 async def suggest_cancel_handler(callback: CallbackQuery, state: FSMContext):
     await state.clear()
-    await message.answer(
+    await callback.message.answer(
         "Добавление места отменено. Вы вернулись в главное меню:",
         reply_markup=main_keyboard(),
     )
@@ -433,7 +433,7 @@ async def suggest_photo_received(message: Message, state: FSMContext, bot: Bot):
     wait_msg = await message.answer("⏳ Отправляю заявку владельцу бота...")
     await state.update_data(image_url=image_url)
     data = await state.get_data()
-    data["from_username"] = message.from_user.username или str(message.from_user.id)
+    data["from_username"] = message.from_user.username or str(message.from_user.id)
     success, status_msg = await send_place_to_owner(bot, data, photo_bytes=photo_bytes)
     await state.clear()
     await wait_msg.delete()
@@ -441,10 +441,10 @@ async def suggest_photo_received(message: Message, state: FSMContext, bot: Bot):
     if success:
         await message.answer(f"✅ {status_msg}", reply_markup=main_keyboard())
     else:
-        await message.answer(f"❌ {status_msg}, reply_markup=main_keyboard())
+        await message.answer(f"❌ {status_msg}", reply_markup=main_keyboard())
 
 
-# --- ОСТАЛЬНЫЕ ОБРАБОТчики ---
+# --- ОСТАЛЬНЫЕ ОБРАБОТЧИКИ ---
 
 @router.callback_query(F.data == "about")
 async def about_handler(callback: CallbackQuery):
@@ -463,8 +463,8 @@ async def mobile_handler(callback: CallbackQuery):
     await callback.answer()
 
 
-@rourter.callback_query(F.data == "main")
-async def back_to_main(callback: CallbackQuery, state: FSMHandlers:
+@router.callback_query(F.data == "main")
+async def back_to_main(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     await callback.message.answer(
         "Добро пожаловать в бот ТюменьТур\n\nВыберите, что нужно, в меню ниже:",
@@ -477,7 +477,12 @@ async def back_to_main(callback: CallbackQuery, state: FSMHandlers:
 async def start(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(
-        "@router.message(Command("download"))
+        "Добро пожаловать в бот ТюменьТур\n\nВыберите, что нужно, в меню ниже:",
+        reply_markup=main_keyboard(),
+    )
+
+
+@router.message(Command("download"))
 async def mob(message: Message):
     file_to_send = FSInputFile(APK_FILE_PATH)
     await message.answer_document(document=file_to_send, caption="APK-файл нашего приложения")
