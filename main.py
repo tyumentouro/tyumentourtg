@@ -21,23 +21,19 @@ from dotenv import load_dotenv
 
 load_dotenv()
 TOKEN = getenv("BOT_TOKEN")
+OWNER_ID = getenv("OWNER_ID")
 
 dp = Dispatcher()
 router = Router()
 dp.include_router(router)
 
-# Пути к локальным файлам и точные URL-адреса
 APK_FILE_PATH = "resources/ttap.apk"
 PLACEHOLDER_IMAGE_PATH = "resources/placeholder.jpg"
-API_URL = "https://tyumen-lab.ru/api.php"
-FORM_URL = "https://tyumen-lab.ru/form.php"
+API_URL = "https://tyumen-lab.ru"
 SITE_URL = "https://xn--e1anemgdh4eo.xn--p1ai"
 
-# Кэш мест по городам
 places_cache: dict[str, list[dict]] = {}
 
-
-# --- СОСТОЯНИЯ ДЛЯ ВВОДА НОВОГО МЕСТА (FSM) ---
 
 class SuggestPlaceState(StatesGroup):
     choosing_city = State()
@@ -48,7 +44,6 @@ class SuggestPlaceState(StatesGroup):
 
 
 def clean_text(text: str) -> str:
-    """Убирает лишние переносы строк внутри предложений, сохраняя абзацы."""
     if not text:
         return ""
     text = text.replace("\r\n", "\n").replace("\\r\\n", "\n").replace("\\n", "\n")
@@ -57,7 +52,6 @@ def clean_text(text: str) -> str:
 
 
 async def fetch_places_for_city(city: str, force_refresh: bool = False) -> list[dict]:
-    """Получает места из MySQL через https://tyumen-lab.ru."""
     if not force_refresh and city in places_cache and places_cache[city]:
         return places_cache[city]
 
@@ -72,7 +66,6 @@ async def fetch_places_for_city(city: str, force_refresh: bool = False) -> list[
                 if resp.status == 200:
                     data = await resp.json(content_type=None)
                     all_places = data.get("places", [])
-
                     city_places = [
                         p for p in all_places
                         if str(p.get("city", "")).strip().lower() == city.strip().lower()
@@ -87,7 +80,6 @@ async def fetch_places_for_city(city: str, force_refresh: bool = False) -> list[
 
 
 async def download_photo_file(url: str) -> BufferedInputFile | FSInputFile:
-    """Скачивает картинку по ссылке на стороне бота и упаковывает для Telegram."""
     if url:
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
@@ -102,39 +94,72 @@ async def download_photo_file(url: str) -> BufferedInputFile | FSInputFile:
                             return BufferedInputFile(img_bytes, filename="place.jpg")
         except Exception as e:
             print(f"Не удалось скачать фото {url}: {e}")
-
     return FSInputFile(PLACEHOLDER_IMAGE_PATH)
 
 
-async def send_place_to_server(data: dict, photo_bytes: bytes | None = None) -> tuple[bool, str]:
-    """Отправляет собранные в боте данные на https://tyumen-lab.ru методом POST."""
-    form = aiohttp.FormData()
-    form.add_field("city", data.get("city", ""))
-    form.add_field("title", data.get("title", ""))
-    form.add_field("description", data.get("description", ""))
-    form.add_field("address", data.get("address", ""))
-    form.add_field("image_url", data.get("image_url", ""))
+async def download_image_bytes(url: str) -> bytes | None:
+    if not url:
+        return None
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
+        "Referer": SITE_URL,
+    }
+    try:
+        async with aiohttp.ClientSession(headers=headers) as session:
+            async with session.get(url, timeout=10) as resp:
+                if resp.status == 200:
+                    return await resp.read()
+    except Exception as e:
+        print(f"Не удалось скачать фото {url}: {e}")
+    return None
 
-    if photo_bytes:
-        form.add_field(
-            "photo",
-            io.BytesIO(photo_bytes),
-            filename="place.jpg",
-            content_type="image/jpeg"
-        )
+
+async def send_place_to_owner(bot: Bot, data: dict, photo_bytes: bytes | None = None) -> tuple[bool, str]:
+    title = html.escape(clean_text(data.get("title", "Без названия")))
+    desc = html.escape(clean_text(data.get("description", "")))
+    addr = html.escape(clean_text(data.get("address", "Не указан")))
+    city = html.escape(data.get("city", "Не указан"))
+    image_url = data.get("image_url", "")
+    username = data.get("from_username", "неизвестен")
+
+    text = (
+        "📝 <b>Новое предложение места</b>\n\n"
+        f"<b>От:</b> @{username}\n"
+        f"<b>Город:</b> {city}\n"
+        f"<b>Название:</b> {title}\n"
+        f"<b>Адрес:</b> {addr}\n\n"
+        f"<b>Описание:</b>\n{desc}"
+    )
+    if image_url:
+        text += f"\n\n🔗 Ссылка на фото: {image_url}"
+    if len(text) > 1024:
+        text = text[:1021] + "..."
 
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.post(FORM_URL, data=form, timeout=15) as resp:
-                resp_text = await resp.text()
-                if resp.status == 200:
-                    return True, "Место успешно отправлено и сохранено!"
-                return False, f"Сервер вернул ошибку ({resp.status}): {resp_text[:150]}"
+        if photo_bytes:
+            await bot.send_photo(
+                chat_id=OWNER_ID,
+                photo=BufferedInputFile(photo_bytes, filename="place.jpg"),
+                caption=text,
+                parse_mode="HTML",
+            )
+            return True, "Место отправлено на модерацию владельцу бота!"
+
+        img = await download_image_bytes(image_url)
+        if img:
+            await bot.send_photo(
+                chat_id=OWNER_ID,
+                photo=BufferedInputFile(img, filename="place.jpg"),
+                caption=text,
+                parse_mode="HTML",
+            )
+            return True, "Место отправлено на модерацию владельцу бота!"
+
+        await bot.send_message(chat_id=OWNER_ID, text=text, parse_mode="HTML")
+        return True, "Место отправлено на модерацию владельцу бота!"
     except Exception as e:
-        return False, f"Не удалось связаться с сервером: {e}"
+        return False, f"Не удалось отправить заявку владельцу: {e}"
 
-
-# --- КЛАВИАТУРЫ ---
 
 def main_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
@@ -283,7 +308,7 @@ async def switch_place_handler(callback: CallbackQuery):
     caption = format_place_caption(city, place, index, len(places))
     kb = place_navigation_keyboard(city, index, len(places))
     media = InputMediaPhoto(media=photo_file, caption=caption, parse_mode="HTML")
-    await callback.message.edit_media(media=media, reply_markup=kb)
+    await callback.message.edit_media(message, media=media, reply_markup=kb)
 
 
 # --- ОБРАБОТЧИКИ ПРЕДЛОЖЕНИЯ НОВОГО МЕСТА (FSM) ---
@@ -303,7 +328,7 @@ async def suggest_start_handler(callback: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data == "suggest_cancel")
 async def suggest_cancel_handler(callback: CallbackQuery, state: FSMContext):
     await state.clear()
-    await callback.message.answer(
+    await message.answer(
         "Добавление места отменено. Вы вернулись в главное меню:",
         reply_markup=main_keyboard(),
     )
@@ -376,12 +401,12 @@ async def suggest_address_entered(message: Message, state: FSMContext):
 
 @router.callback_query(SuggestPlaceState.uploading_photo, F.data == "suggest_skip_photo")
 async def suggest_skip_photo_handler(callback: CallbackQuery, state: FSMContext):
-    await callback.answer("Отправляю данные на сервер...")
+    await callback.answer("Отправляю данные владельцу...")
     data = await state.get_data()
-    success, status_msg = await send_place_to_server(data, photo_bytes=None)
+    data["from_username"] = callback.from_user.username or str(callback.from_user.id)
+    success, status_msg = await send_place_to_owner(callback.bot, data, photo_bytes=None)
     await state.clear()
     if success:
-        places_cache.pop(data.get("city", ""), None)  # Сбрасываем кэш
         await callback.message.answer(f"✅ {status_msg}", reply_markup=main_keyboard())
     else:
         await callback.message.answer(f"❌ {status_msg}", reply_markup=main_keyboard())
@@ -405,21 +430,21 @@ async def suggest_photo_received(message: Message, state: FSMContext, bot: Bot):
         )
         return
 
-    wait_msg = await message.answer("⏳ Отправляю информацию на сервер...")
+    wait_msg = await message.answer("⏳ Отправляю заявку владельцу бота...")
     await state.update_data(image_url=image_url)
     data = await state.get_data()
-    success, status_msg = await send_place_to_server(data, photo_bytes=photo_bytes)
+    data["from_username"] = message.from_user.username или str(message.from_user.id)
+    success, status_msg = await send_place_to_owner(bot, data, photo_bytes=photo_bytes)
     await state.clear()
     await wait_msg.delete()
 
     if success:
-        places_cache.pop(data.get("city", ""), None)
         await message.answer(f"✅ {status_msg}", reply_markup=main_keyboard())
     else:
-        await message.answer(f"❌ {status_msg}", reply_markup=main_keyboard())
+        await message.answer(f"❌ {status_msg}, reply_markup=main_keyboard())
 
 
-# --- ОСТАЛЬНЫЕ ОБРАБОТЧИКИ ---
+# --- ОСТАЛЬНЫЕ ОБРАБОТчики ---
 
 @router.callback_query(F.data == "about")
 async def about_handler(callback: CallbackQuery):
@@ -438,8 +463,8 @@ async def mobile_handler(callback: CallbackQuery):
     await callback.answer()
 
 
-@router.callback_query(F.data == "main")
-async def back_to_main(callback: CallbackQuery, state: FSMContext):
+@rourter.callback_query(F.data == "main")
+async def back_to_main(callback: CallbackQuery, state: FSMHandlers:
     await state.clear()
     await callback.message.answer(
         "Добро пожаловать в бот ТюменьТур\n\nВыберите, что нужно, в меню ниже:",
@@ -452,12 +477,7 @@ async def back_to_main(callback: CallbackQuery, state: FSMContext):
 async def start(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(
-        "Добро пожаловать в бот ТюменьТур\n\nВыберите, что нужно, в меню ниже:",
-        reply_markup=main_keyboard(),
-    )
-
-
-@router.message(Command("download"))
+        "@router.message(Command("download"))
 async def mob(message: Message):
     file_to_send = FSInputFile(APK_FILE_PATH)
     await message.answer_document(document=file_to_send, caption="APK-файл нашего приложения")
