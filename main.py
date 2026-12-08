@@ -6,6 +6,7 @@ import re
 import aiohttp
 from aiogram import Bot, Dispatcher, Router, F
 from aiogram.filters import Command
+from aiogram.filters.command import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
